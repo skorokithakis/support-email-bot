@@ -16,10 +16,10 @@ from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any, Optional
 
+import anthropic
 from imap_tools import AND
 from imap_tools import MailBox
 from imap_tools import MailMessage
-import litellm
 
 UTC = timezone.utc
 
@@ -185,37 +185,58 @@ Please write a helpful and professional response to this customer email. Make su
 8. DO NOT assume things, and DO NOT say you have checked things you haven't. If you don't have access to check something, just don't assume or say anything about it. You MUST NEVER make implicit assumptions that might be wrong.
 """
 
-    # Call LiteLLM API
-    kwargs: dict[str, Any] = {
+    # Call the Anthropic API. api_key is required and passed explicitly so the
+    # SDK never falls back to ambient ANTHROPIC_API_KEY. The base URL is only
+    # passed when configured; otherwise the SDK applies its own default (which
+    # includes ANTHROPIC_BASE_URL).
+    api_key = CONFIG.get("llm_api_key")
+    if not api_key:
+        raise ValueError("llm_api_key is missing or empty in the config file.")
+    client_kwargs: dict[str, Any] = {
+        "api_key": api_key,
+        # process_new_emails already retries failed emails; SDK-level retries
+        # would multiply that and hide the real attempt count.
+        "max_retries": 0,
+    }
+    llm_base_url = CONFIG.get("llm_base_url")
+    if llm_base_url:
+        client_kwargs["base_url"] = llm_base_url
+    client = anthropic.Anthropic(**client_kwargs)
+
+    request: dict[str, Any] = {
         "model": CONFIG["model"],
-        "messages": [
-            {
-                "role": "system",
-                "content": "You are a helpful customer support agent. Always be professional, empathetic, and solution-oriented.",
-            },
-            {"role": "user", "content": prompt},
-        ],
+        # Thinking tokens count toward max_tokens, and the SDK refuses to make
+        # a non-streaming request whose max_tokens is large enough to risk the
+        # 10 minute request limit, so 16000 is a safe ceiling for replies.
+        "max_tokens": 16000,
+        "system": "You are a helpful customer support agent. Always be professional, empathetic, and solution-oriented.",
+        "messages": [{"role": "user", "content": prompt}],
     }
 
-    # api_key: config only; treat empty string as not set
-    api_key = CONFIG.get("llm_api_key")
-    if api_key:
-        kwargs["api_key"] = api_key
-
-    # api_base: config only; treat empty string as not set
-    api_base = CONFIG.get("llm_base_url")
-    if api_base:
-        kwargs["api_base"] = api_base
-
-    # reasoning_effort: config with default of "medium", omit if falsy
+    # reasoning_effort is passed through unvalidated: an unknown value is an
+    # API error, which is the correct feedback for a bad config value.
     effort = CONFIG.get("reasoning_effort", "medium")
     if effort:
-        kwargs["reasoning_effort"] = effort
+        request["thinking"] = {"type": "adaptive"}
+        request["output_config"] = {"effort": effort}
 
-    response = litellm.completion(**kwargs)
+    response = client.messages.create(**request)
 
-    # Extract the generated response
-    reply_body = response.choices[0].message.content
+    # A truncated response is not a usable reply, and a blank one must never
+    # reach the customer. Raising here makes process_new_emails count the
+    # failure and retry instead.
+    if response.stop_reason == "max_tokens":
+        raise RuntimeError(
+            f"Reply was truncated at max_tokens ({request['max_tokens']})"
+        )
+
+    # Thinking blocks carry no reply text, so only text blocks are joined.
+    reply_body = "".join(
+        block.text for block in response.content if block.type == "text"
+    )
+
+    if not reply_body.strip():
+        raise RuntimeError("Model returned an empty reply")
 
     return {
         "subject": f"Re: {original_email.subject}",

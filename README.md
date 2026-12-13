@@ -5,7 +5,7 @@ An automated email support system that monitors IMAP folders and uses AI to gene
 ## Features
 
 - Monitors multiple email folders for incoming support requests
-- Uses an LLM (via LiteLLM) to generate context-aware responses based on product documentation
+- Uses an LLM (Anthropic's API via the official `anthropic` Python SDK) to generate context-aware responses based on product documentation
 - Maintains proper email threading for organized conversations
 - Tracks processed emails to avoid duplicate responses
 - Configurable per-folder documentation and response prompts
@@ -44,10 +44,10 @@ The `config.json` file controls:
 - `state_file`: JSON file used to track processed emails.
 
 ### LLM settings
-- `model`: A LiteLLM model string (e.g. `anthropic/claude-opus-4-6`). Supports any provider LiteLLM supports.
-- `llm_api_key`: API key for the LLM provider (config key only; no environment variable support).
-- `llm_base_url` (optional): Custom base URL for the LLM API. Leave empty or omit to use the provider's default. Useful for pointing at a self-hosted or proxy upstream.
-- `reasoning_effort` (optional): Accepts `"low"`, `"medium"`, or `"high"`. Defaults to `"medium"` if omitted. Set to `null` to disable adaptive thinking / extended reasoning.
+- `model`: A plain Anthropic model ID (e.g. `claude-opus-4-6`). This is a breaking change: LiteLLM-style model strings are no longer accepted, so drop the `anthropic/` prefix.
+- `llm_api_key`: Anthropic API key. Required, config key only, with no environment variable fallback.
+- `llm_base_url` (optional): Custom base URL for an Anthropic-compatible endpoint. Useful for pointing at a self-hosted or proxy upstream. When empty, the SDK falls back to `ANTHROPIC_BASE_URL`; if that is also unset, the default Anthropic endpoint is used.
+- `reasoning_effort` (optional): Accepts `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"`; which values a given model supports depends on the model. Defaults to `"medium"` if omitted. Setting it to `null` omits the thinking and effort parameters, so the model's own default applies. The value is not validated by the bot; an unsupported one is rejected by the API.
 
 ### Other settings
 - `company_name` / `support_email`: Used in response templates.
