@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import smtplib
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -23,8 +24,23 @@ from imap_tools import MailMessage
 
 UTC = timezone.utc
 
+# A dead IMAP or SMTP connection must not block the bot forever. imap_tools
+# and smtplib both default to no timeout.
+NETWORK_TIMEOUT_SECONDS = 60
+
+# A single cycle can legitimately exceed 30 minutes because every LLM call may
+# take up to the SDK's 10 minute default, so the watchdog allows the full wait
+# between cycles plus a 30 minute grace period before treating the bot as stuck.
+WATCHDOG_GRACE_SECONDS = 30 * 60
+WATCHDOG_POLL_SECONDS = 60
+WATCHDOG_NOTIFY_TIMEOUT_SECONDS = 30
+
 # Global configuration variable
 CONFIG: dict[str, Any] = {}
+
+# Monotonic timestamp of the last observed progress, shared with the watchdog
+# thread. A single float is safe to read and assign under the GIL.
+_last_progress_time = time.monotonic()
 
 
 # Load configuration from JSON file
@@ -126,6 +142,42 @@ def send_notification(body: str, title: str = "Support bot error") -> None:
         if isinstance(e, urllib.error.HTTPError):
             detail += f" (HTTP {e.code})"
         print(f"Warning: could not send notification: {detail}")
+
+
+def record_progress() -> None:
+    """Record that the main loop made progress, for the watchdog to observe."""
+    global _last_progress_time
+    _last_progress_time = time.monotonic()
+
+
+def start_watchdog(stall_limit_seconds: float) -> None:
+    """Start the daemon thread that kills the process when progress stalls."""
+    record_progress()
+
+    def watch() -> None:
+        while True:
+            time.sleep(WATCHDOG_POLL_SECONDS)
+            stalled_for = time.monotonic() - _last_progress_time
+            if stalled_for > stall_limit_seconds:
+                # send_notification's socket timeout does not bound DNS
+                # resolution, so run it in its own thread and cap the wait.
+                notify_thread = threading.Thread(
+                    target=send_notification,
+                    args=(
+                        "No progress for "
+                        f"{int(stalled_for // 60)} minutes; exiting so Docker "
+                        "restarts the bot.",
+                        "Support bot stalled",
+                    ),
+                    daemon=True,
+                )
+                notify_thread.start()
+                notify_thread.join(timeout=WATCHDOG_NOTIFY_TIMEOUT_SECONDS)
+                # sys.exit only stops the thread. os._exit ends the process so
+                # Docker's restart policy can start the bot again.
+                os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def generate_reply_content(
@@ -339,7 +391,11 @@ def send_reply(
     msg.attach(body)
 
     # Send email
-    with smtplib.SMTP(CONFIG["smtp_server"], CONFIG["smtp_port"]) as server:
+    with smtplib.SMTP(
+        CONFIG["smtp_server"],
+        CONFIG["smtp_port"],
+        timeout=NETWORK_TIMEOUT_SECONDS,
+    ) as server:
         server.starttls()
         server.login(CONFIG["email"], CONFIG["password"])
         server.send_message(msg)
@@ -352,7 +408,7 @@ def send_reply(
         msg_string = msg.as_string()
 
         # Connect to IMAP to save the sent message
-        with MailBox(CONFIG["imap_server"]).login(
+        with MailBox(CONFIG["imap_server"], timeout=NETWORK_TIMEOUT_SECONDS).login(
             CONFIG["email"], CONFIG["password"]
         ) as mailbox:
             # Set the folder to the same as the original message
@@ -384,16 +440,25 @@ def process_new_emails(
     config_path: str,
     confirm: bool,
     debug: bool,
-) -> tuple[int, bool]:
-    """Check for new emails and process them for a specific folder."""
+) -> tuple[int, bool, int, int, int]:
+    """Check for new emails and process them for a specific folder.
+
+    Returns (processed_count, state_changed, message_count, attempted_count,
+    failed_count).
+    """
     processed_count = 0
+    attempted_count = 0
+    failed_count = 0
     state_changed = False
     max_retries = 3  # Total of 3 attempts (initial + 2 retries)
 
     # Fetch all emails once to avoid multiple IMAP fetches.
     if debug:
         print(f"[debug] Fetching all messages in '{folder_name}'...")
-    all_emails = list(mailbox.fetch(AND(all=True)))
+    all_emails: list[MailMessage] = []
+    for msg in mailbox.fetch(AND(all=True)):
+        all_emails.append(msg)
+        record_progress()
     sent_emails: list[MailMessage] = []
     sent_folders: list[str] = []
     sent_folder_value = CONFIG.get("sent_folders", CONFIG.get("sent_folder"))
@@ -427,12 +492,14 @@ def process_new_emails(
                         f"[debug] Fetching all messages in sent folder '{sent_folder}'..."
                     )
                 mailbox.folder.set(sent_folder)
+                fetched: list[MailMessage] = []
                 if sent_since_date:
-                    fetched = list(
-                        mailbox.fetch(AND(all=True, sent_date_gte=sent_since_date))
-                    )
+                    sent_criteria = AND(all=True, sent_date_gte=sent_since_date)
                 else:
-                    fetched = list(mailbox.fetch(AND(all=True)))
+                    sent_criteria = AND(all=True)
+                for msg in mailbox.fetch(sent_criteria):
+                    fetched.append(msg)
+                    record_progress()
                 sent_emails.extend(fetched)
                 if debug:
                     print(
@@ -568,6 +635,7 @@ def process_new_emails(
         if retry_count > 0:
             print(f"  Retry attempt: {retry_count}/{max_retries - 1}")
 
+        attempted_count += 1
         try:
             # Generate reply content using folder-specific configuration
             reply_content = generate_reply_content(msg, folder_name, config_path)
@@ -588,6 +656,7 @@ def process_new_emails(
             processed_count += 1
 
         except Exception as e:
+            failed_count += 1
             # Increment retry count
             folder_state["retry_counts"][uid_str] = retry_count + 1
             # retry_counts/failed_emails changed, so this cycle must save state.
@@ -635,10 +704,18 @@ def process_new_emails(
                 remaining_retries = max_retries - folder_state["retry_counts"][uid_str]
                 print(f"  Will retry {remaining_retries} more time(s) in future runs.")
 
+        record_progress()
+
     if processed_count > 0:
         state_changed = True
 
-    return processed_count, state_changed
+    return (
+        processed_count,
+        state_changed,
+        len(all_emails),
+        attempted_count,
+        failed_count,
+    )
 
 
 def main(
@@ -696,6 +773,9 @@ def main(
 
     print("\n" + "=" * 50)
 
+    if not confirm:
+        start_watchdog(CONFIG["check_interval"] + WATCHDOG_GRACE_SECONDS)
+
     state = load_state(config_path)
 
     # Lets the owner see that the notification channel works. Sent after the
@@ -708,7 +788,7 @@ def main(
         cycle_errors: list[str] = []
         try:
             # Connect to mailbox
-            with MailBox(CONFIG["imap_server"]).login(
+            with MailBox(CONFIG["imap_server"], timeout=NETWORK_TIMEOUT_SECONDS).login(
                 CONFIG["email"], CONFIG["password"]
             ) as mailbox:
                 total_processed = 0
@@ -716,12 +796,21 @@ def main(
 
                 # Process each configured folder
                 for folder_name in CONFIG["folders"]:
+                    message_count: Optional[int] = None
+                    attempted_count = 0
+                    failed_count = 0
                     try:
                         # Select folder
                         mailbox.folder.set(folder_name)
 
                         # Process new emails for this folder
-                        processed, state_changed = process_new_emails(
+                        (
+                            processed,
+                            state_changed,
+                            message_count,
+                            attempted_count,
+                            failed_count,
+                        ) = process_new_emails(
                             mailbox,
                             folder_name,
                             state[folder_name],
@@ -745,6 +834,16 @@ def main(
                             f"{str(e)[:300]}"
                         )
                         continue
+                    finally:
+                        message_count_text = (
+                            "?" if message_count is None else str(message_count)
+                        )
+                        print(
+                            f"{datetime.now(UTC).isoformat()} folder='{folder_name}' "
+                            f"messages={message_count_text} new={attempted_count} "
+                            f"failed={failed_count}"
+                        )
+                        record_progress()
 
                 if any_state_changed:
                     save_state(state, config_path)
@@ -762,6 +861,7 @@ def main(
         if cycle_errors and not previous_cycle_failed:
             send_notification("Cycle failed:\n" + "\n".join(cycle_errors))
         previous_cycle_failed = bool(cycle_errors)
+        record_progress()
 
         # If running once, break after first iteration
         if once:
