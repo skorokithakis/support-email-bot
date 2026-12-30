@@ -35,6 +35,13 @@ WATCHDOG_GRACE_SECONDS = 30 * 60
 WATCHDOG_POLL_SECONDS = 60
 WATCHDOG_NOTIFY_TIMEOUT_SECONDS = 30
 
+# The IMAP server sometimes drops a login or stalls a read, and the next cycle
+# works. Those single failures need no action, so the owner only wants a
+# notification when failures persist (wrong password, renamed folder, outage).
+# Removing the notification entirely was rejected: the watchdog counts failed
+# cycles as progress, so a persistent failure would otherwise be silent.
+FAILED_CYCLES_BEFORE_NOTIFICATION = 3
+
 # Global configuration variable
 CONFIG: dict[str, Any] = {}
 
@@ -783,7 +790,7 @@ def main(
     # point and a restart loop does not send one message per restart.
     send_notification("Support bot started.", "Support bot started")
 
-    previous_cycle_failed = False
+    consecutive_failed_cycles = 0
     while True:
         cycle_errors: list[str] = []
         try:
@@ -857,10 +864,10 @@ def main(
             print("Will retry in next interval...")
             cycle_errors.append(f"connection: {type(e).__name__}: {str(e)[:300]}")
 
-        # Notify once when a run of failing cycles starts, not on every cycle.
-        if cycle_errors and not previous_cycle_failed:
+        # Notify once per run of failing cycles, when it reaches the threshold.
+        consecutive_failed_cycles = consecutive_failed_cycles + 1 if cycle_errors else 0
+        if consecutive_failed_cycles == FAILED_CYCLES_BEFORE_NOTIFICATION:
             send_notification("Cycle failed:\n" + "\n".join(cycle_errors))
-        previous_cycle_failed = bool(cycle_errors)
         record_progress()
 
         # If running once, break after first iteration

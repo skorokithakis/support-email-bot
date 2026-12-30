@@ -58,7 +58,7 @@ The `config.json` file controls:
 ### Other settings
 - `company_name` / `support_email`: Used in response templates.
 - `send_emails` (boolean): If `true`, emails will be sent. If `false` or not present, runs in dry-run mode and only prints the replies without sending them.
-- `ntfy_url` (optional): Full ntfy topic URL (for example `https://ntfy.sh/example-topic`). When set, the bot sends an ntfy push notification when it starts (so you can see that notifications work), when it gives up on an email after all retries, once when a run of failing cycles starts, and when the watchdog finds the bot stalled. Notifications never include the sender address or subject, and there is no ntfy authentication support. Leave empty or omit to disable notifications.
+- `ntfy_url` (optional): Full ntfy topic URL (for example `https://ntfy.sh/example-topic`). When set, the bot sends an ntfy push notification when it starts (so you can see that notifications work), when it gives up on an email after all retries, once when 3 cycles in a row have failed (single transient failures are not reported), and when the watchdog finds the bot stalled. Notifications never include the sender address or subject, and there is no ntfy authentication support. Leave empty or omit to disable notifications.
 - `sent_folder` / `sent_folders` (optional): Folder(s) to check for already-sent replies.
 - `sent_lookback_days` (optional): How many days back to look in sent folders.
 
